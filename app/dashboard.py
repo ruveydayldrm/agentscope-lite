@@ -1,0 +1,278 @@
+"""AgentScope Lite - Streamlit dashboard. Every number comes from SQLite records.
+
+Run:  streamlit run app/dashboard.py
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import pandas as pd  # noqa: E402
+import plotly.graph_objects as go  # noqa: E402
+import streamlit as st  # noqa: E402
+from sqlalchemy import select  # noqa: E402
+
+from database.connection import session_scope  # noqa: E402
+from database.models import Evaluation, Execution, Span  # noqa: E402
+from monitoring.metrics import summarize_rows  # noqa: E402
+from monitoring.trace import build_tree  # noqa: E402
+
+C = dict(bg="#090B14", surface="#141A2A", primary="#8B5CF6", accent="#22D3EE", success="#34D399",
+         error="#FB7185", text="#F1F5F9", muted="#8B93A7", border="#232B40")
+
+st.set_page_config(page_title="AgentScope Lite", page_icon="◎", layout="wide")
+st.markdown(f"""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono&display=swap');
+html, body, [class*="css"], .stApp {{ font-family: 'Inter', sans-serif; }}
+.stApp {{ background: radial-gradient(1200px 500px at 10% -10%, #8B5CF61a, transparent), {C['bg']}; color:{C['text']}; }}
+[data-testid="stSidebar"] {{ background:{C['surface']}; border-right:1px solid {C['border']}; }}
+header[data-testid="stHeader"] {{ background: transparent; }}
+.block-container {{ padding-top: 2rem; }}
+.brand {{ font-size:1.6rem; font-weight:700; letter-spacing:-.02em; }}
+.brand span {{ background:linear-gradient(90deg,{C['primary']},{C['accent']}); -webkit-background-clip:text; color:transparent; }}
+.sub {{ color:{C['muted']}; font-size:.9rem; margin-top:-.2rem; }}
+.kpi {{ background:{C['surface']}; border:1px solid {C['border']}; border-radius:14px; padding:16px 18px; height:100%; }}
+.kpi-label {{ color:{C['muted']}; font-size:.72rem; text-transform:uppercase; letter-spacing:.08em; font-weight:600; }}
+.kpi-value {{ font-size:1.65rem; font-weight:700; margin-top:6px; letter-spacing:-.02em; }}
+.kpi-sub {{ color:{C['muted']}; font-size:.75rem; margin-top:2px; }}
+.badge {{ display:inline-block; padding:2px 10px; border-radius:999px; font-size:.72rem; font-weight:600;
+          border:1px solid {C['border']}; margin-left:6px; }}
+.card-title {{ font-weight:600; font-size:.95rem; margin:4px 0 2px; }}
+.mono {{ font-family:'JetBrains Mono', monospace; font-size:.8rem; }}
+[data-testid="stDataFrame"] {{ border:1px solid {C['border']}; border-radius:12px; }}
+.stTabs [data-baseweb="tab-list"] {{ gap:6px; }}
+.stTabs [data-baseweb="tab"] {{ background:{C['surface']}; border-radius:8px; padding:6px 14px; border:1px solid {C['border']}; }}
+.stTabs [aria-selected="true"] {{ border-color:{C['primary']}; }}
+</style>""", unsafe_allow_html=True)
+
+
+# ------------------------------------------------------------------ data
+@st.cache_data(ttl=5)
+def load_executions() -> pd.DataFrame:
+    with session_scope() as s:
+        rows = list(s.scalars(select(Execution).order_by(Execution.start_time)))
+        return pd.DataFrame([{c.name: getattr(r, c.name) for c in Execution.__table__.columns} for r in rows])
+
+
+def load_trace(execution_id: str) -> tuple[list[tuple[int, Span]], list[Evaluation]]:
+    with session_scope() as s:
+        e = s.get(Execution, execution_id)
+        return build_tree(list(e.spans)), list(e.evaluations)
+
+
+def to_rows(frame: pd.DataFrame) -> list[Execution]:
+    """DataFrame -> transient Execution objects (NaN -> None so metrics stay correct)."""
+    clean = frame.astype(object).where(frame.notna(), None)
+    return [Execution(**r) for r in clean.to_dict("records")]
+
+
+def layout(fig: go.Figure, height: int = 300) -> go.Figure:
+    fig.update_layout(
+        height=height, paper_bgcolor=C["surface"], plot_bgcolor=C["surface"],
+        font=dict(family="Inter", color=C["text"], size=12), margin=dict(l=12, r=12, t=12, b=12),
+        legend=dict(orientation="h", y=1.12, x=0, bgcolor="rgba(0,0,0,0)"),
+        xaxis=dict(gridcolor=C["border"], zeroline=False), yaxis=dict(gridcolor=C["border"], zeroline=False),
+        hoverlabel=dict(bgcolor=C["bg"], bordercolor=C["border"], font_family="Inter"),
+    )
+    return fig
+
+
+def kpi(col, label: str, value: str, sub: str = "", color: str = C["text"]) -> None:
+    col.markdown(f'<div class="kpi"><div class="kpi-label">{label}</div>'
+                 f'<div class="kpi-value" style="color:{color}">{value}</div>'
+                 f'<div class="kpi-sub">{sub}</div></div>', unsafe_allow_html=True)
+
+
+def chart(title: str, fig: go.Figure) -> None:
+    st.markdown(f'<div class="card-title">{title}</div>', unsafe_allow_html=True)
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+
+# ------------------------------------------------------------------ sidebar
+with st.sidebar:
+    st.markdown('<div class="brand"><span>◎ AgentScope</span> Lite</div>', unsafe_allow_html=True)
+    st.caption("Monitor · Trace · Evaluate")
+    st.divider()
+    st.markdown("**Run demo agent**")
+    question = st.text_input("Question", placeholder="What is (12 + 30) * 2?", label_visibility="collapsed")
+    if st.button("Run ▶", type="primary", use_container_width=True) and question.strip():
+        from agents.demo_agent import DemoAgent
+
+        result = DemoAgent().run(question.strip())
+        st.cache_data.clear()
+        (st.success if result.status == "success" else st.error)(
+            result.answer or result.error or "", icon="✅" if result.status == "success" else "⚠️")
+    st.divider()
+
+df_all = load_executions()
+if df_all.empty:
+    st.markdown('<div class="brand"><span>◎ AgentScope</span> Lite</div>', unsafe_allow_html=True)
+    st.info("No executions recorded yet. Run `python examples/run_demo.py` or use the sidebar.")
+    st.stop()
+
+with st.sidebar:
+    agents = sorted(df_all["agent_name"].unique())
+    sel_agents = st.multiselect("Agents", agents, default=agents)
+    modes = sorted(df_all["mode"].unique())
+    sel_modes = st.multiselect("Mode", modes, default=modes)
+    if st.button("↻ Refresh", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+df = df_all[df_all["agent_name"].isin(sel_agents) & df_all["mode"].isin(sel_modes)].copy()
+
+# ------------------------------------------------------------------ header + KPIs
+st.markdown('<div class="brand">Agent <span>Observability</span></div>'
+            f'<div class="sub">{len(df)} executions · last run {df_all["start_time"].max():%Y-%m-%d %H:%M:%S} UTC</div>',
+            unsafe_allow_html=True)
+st.write("")
+
+summary = summarize_rows(to_rows(df)) if not df.empty else None
+if summary is None:
+    st.warning("No executions match the current filters.")
+    st.stop()
+
+cols = st.columns(6)
+kpi(cols[0], "Executions", f"{summary.total}", f"{summary.live_runs} live · {summary.mock_runs} mock")
+kpi(cols[1], "Success rate", f"{summary.success_rate:.0%}", f"{summary.succeeded} succeeded", C["success"])
+kpi(cols[2], "Failure rate", f"{summary.failure_rate:.0%}", f"{summary.failed} failed", C["error"])
+kpi(cols[3], "Avg latency", f"{summary.avg_latency_ms:.0f} ms" if summary.avg_latency_ms is not None else "—",
+    f"p95 {summary.p95_latency_ms:.0f} ms" if summary.p95_latency_ms is not None else "", C["accent"])
+tok = summary.input_tokens + summary.output_tokens
+kpi(cols[4], "Tokens", f"{tok:,}" if summary.live_runs else "—",
+    f"in {summary.input_tokens:,} · out {summary.output_tokens:,}" if summary.live_runs else "not tracked in mock mode")
+kpi(cols[5], "Est. cost", f"${summary.total_cost:.4f}" if summary.live_runs else "—", "USD, priced models only",
+    C["primary"])
+st.write("")
+
+tab_overview, tab_runs, tab_agents = st.tabs(["Overview", "Executions & traces", "Agent comparison"])
+
+# ------------------------------------------------------------------ overview
+with tab_overview:
+    left, right = st.columns([2, 1])
+    with left:
+        fig = go.Figure()
+        for status, color in (("success", C["success"]), ("error", C["error"])):
+            d = df[df["status"] == status]
+            fig.add_trace(go.Scatter(x=d["start_time"], y=d["duration_ms"], mode="markers", name=status,
+                                     marker=dict(color=color, size=9, line=dict(width=1, color=C["bg"])),
+                                     customdata=d[["agent_name", "user_input"]],
+                                     hovertemplate="%{customdata[0]}<br>%{y:.1f} ms<br>%{customdata[1]}<extra></extra>"))
+        trend = df.sort_values("start_time")["duration_ms"].rolling(5, min_periods=1).mean()
+        fig.add_trace(go.Scatter(x=df.sort_values("start_time")["start_time"], y=trend, name="rolling avg",
+                                 line=dict(color=C["primary"], width=2, shape="spline")))
+        chart("Latency per execution (ms)", layout(fig).update_yaxes(rangemode="tozero"))
+    with right:
+        counts = df["status"].value_counts()
+        fig = go.Figure(go.Pie(labels=counts.index, values=counts.values, hole=0.68, sort=False,
+                               marker=dict(colors=[C["success"] if s == "success" else C["error"] for s in counts.index],
+                                           line=dict(color=C["surface"], width=3))))
+        fig.add_annotation(text=f"<b>{summary.success_rate:.0%}</b><br><span style='font-size:11px'>success</span>",
+                           showarrow=False, font=dict(size=22, color=C["text"]))
+        chart("Success / failure", layout(fig).update_layout(showlegend=True))
+
+    live = df[df["input_tokens"].notna() | df["output_tokens"].notna()]
+    if live.empty:
+        st.info("Token usage chart: no live LLM runs yet. Demo/mock runs do not report tokens. "
+                "Nothing is estimated or fabricated.", icon="ℹ️")
+    else:
+        fig = go.Figure([
+            go.Bar(x=live["start_time"], y=live["input_tokens"], name="input", marker_color=C["primary"]),
+            go.Bar(x=live["start_time"], y=live["output_tokens"], name="output", marker_color=C["accent"]),
+        ])
+        chart("Token usage per live execution", layout(fig).update_layout(barmode="stack"))
+
+# ------------------------------------------------------------------ executions & traces
+with tab_runs:
+    table = df.sort_values("start_time", ascending=False)[
+        ["start_time", "agent_name", "status", "mode", "duration_ms", "model_name", "input_tokens",
+         "output_tokens", "estimated_cost", "user_input", "agent_output", "error", "id"]]
+    st.dataframe(table, use_container_width=True, hide_index=True, height=280, column_config={
+        "start_time": st.column_config.DatetimeColumn("Started (UTC)", format="MMM DD HH:mm:ss"),
+        "duration_ms": st.column_config.NumberColumn("Latency", format="%.1f ms"),
+        "estimated_cost": st.column_config.NumberColumn("Cost", format="$%.6f"),
+        "id": st.column_config.TextColumn("Execution ID"),
+    })
+
+    options = table["id"].tolist()
+    label = {r.id: f"{r.start_time:%H:%M:%S} · {r.agent_name} · {r.status} · {r.user_input[:50]}"
+             for r in table.itertuples()}
+    exec_id = st.selectbox("Inspect trace", options, format_func=label.get)
+    if exec_id:
+        row = table[table["id"] == exec_id].iloc[0]
+        tree, evals = load_trace(exec_id)
+        c1, c2 = st.columns([3, 2])
+        with c1:
+            if tree:
+                t0 = min(sp.start_time for _, sp in tree)
+                ys = [(" " * d) + ("└ " if d else "") + sp.name for d, sp in tree][::-1]
+                spans = [sp for _, sp in tree][::-1]
+                kind_color = {"router": C["muted"], "llm": C["primary"], "tool": C["accent"], "response": C["success"]}
+                fig = go.Figure(go.Bar(
+                    y=ys, x=[sp.duration_ms or 0 for sp in spans], orientation="h",
+                    base=[(sp.start_time - t0).total_seconds() * 1000 for sp in spans],
+                    marker=dict(color=[C["error"] if sp.status == "error" else kind_color.get(sp.kind, C["muted"])
+                                       for sp in spans]),
+                    customdata=[[sp.kind, sp.status, sp.error or ""] for sp in spans],
+                    hovertemplate="%{y}<br>%{x:.2f} ms · %{customdata[0]} · %{customdata[1]}"
+                                  "<br>%{customdata[2]}<extra></extra>"))
+                chart(f"Trace waterfall · total {row['duration_ms']:.1f} ms",
+                      layout(fig, 60 + 34 * len(spans)).update_xaxes(title="ms since start"))
+            else:
+                st.caption("No spans recorded for this execution.")
+        with c2:
+            st.markdown('<div class="card-title">Input</div>', unsafe_allow_html=True)
+            st.code(row["user_input"], language=None)
+            st.markdown('<div class="card-title">Output</div>', unsafe_allow_html=True)
+            st.code(row["agent_output"] or row["error"] or "—", language=None)
+            if tree:
+                st.dataframe(pd.DataFrame([{"span": ("· " * d) + sp.name, "kind": sp.kind, "status": sp.status,
+                                            "ms": round(sp.duration_ms or 0, 2), "tokens": sp.input_tokens}
+                                           for d, sp in tree]), hide_index=True, use_container_width=True)
+
+        st.markdown('<div class="card-title">Evaluation</div>', unsafe_allow_html=True)
+        with st.form(f"eval-{exec_id}"):
+            e1, e2, e3 = st.columns([2, 2, 1])
+            expected = e1.text_input("Expected output (exact match, optional)")
+            keywords = e2.text_input("Keywords (comma separated, optional)")
+            expect_json = e3.checkbox("Expect JSON")
+            if st.form_submit_button("Run deterministic evaluators"):
+                from evaluation.evaluators import evaluate_execution
+
+                evaluate_execution(exec_id, expected or None,
+                                   [k.strip() for k in keywords.split(",") if k.strip()], expect_json)
+                st.rerun()
+        if evals:
+            st.dataframe(pd.DataFrame([{"evaluator": v.evaluator, "type": "🤖 LLM judge" if v.kind == "llm_judge"
+                                        else "📐 deterministic", "score": round(v.score, 3),
+                                        "passed": "✅" if v.passed else "❌", "details": str(v.details)}
+                                       for v in evals]), hide_index=True, use_container_width=True)
+
+# ------------------------------------------------------------------ agent comparison
+with tab_agents:
+    rows = []
+    for name, g in df.groupby("agent_name"):
+        s = summarize_rows(to_rows(g))
+        rows.append({"agent": name, "runs": s.total, "success_rate": s.success_rate,
+                     "avg_latency_ms": s.avg_latency_ms, "p95_latency_ms": s.p95_latency_ms,
+                     "tokens": s.input_tokens + s.output_tokens, "cost_usd": s.total_cost})
+    comp = pd.DataFrame(rows)
+    a, b = st.columns(2)
+    with a:
+        fig = go.Figure(go.Bar(x=comp["agent"], y=comp["success_rate"], marker_color=C["success"],
+                               text=[f"{v:.0%}" for v in comp["success_rate"]], textposition="outside"))
+        chart("Success rate by agent", layout(fig).update_yaxes(tickformat=".0%", range=[0, 1.15]))
+    with b:
+        fig = go.Figure([go.Bar(x=comp["agent"], y=comp["avg_latency_ms"], name="avg", marker_color=C["accent"]),
+                         go.Bar(x=comp["agent"], y=comp["p95_latency_ms"], name="p95", marker_color=C["primary"])])
+        chart("Latency by agent (ms)", layout(fig))
+    st.dataframe(comp.assign(success_rate=comp["success_rate"] * 100), hide_index=True,
+                 use_container_width=True, column_config={
+        "success_rate": st.column_config.ProgressColumn("Success", format="%.0f%%", min_value=0, max_value=100),
+        "avg_latency_ms": st.column_config.NumberColumn("Avg ms", format="%.1f"),
+        "p95_latency_ms": st.column_config.NumberColumn("p95 ms", format="%.1f"),
+        "cost_usd": st.column_config.NumberColumn("Cost", format="$%.6f"),
+    })
