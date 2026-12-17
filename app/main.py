@@ -6,23 +6,26 @@ from __future__ import annotations
 
 import hmac
 import os
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from agents.baseline import baseline_target
 from agents.demo_agent import ANSWER_PROMPTS, DemoAgent
 from database.connection import session_scope
-from database.models import Execution, ModelPrice
+from database.models import Dataset, Execution, Experiment, ModelPrice
 from evaluation.evaluators import EvalConfig, evaluate_execution, get_judge
+from experiments import compare_experiments, create_dataset, get_dataset, run_experiment
+from experiments.datasets import MAX_ITEMS, DatasetItemIn
 from monitoring.ingest import IngestBatch, store_trace
 from monitoring.metrics import agent_comparison, summarize
 from monitoring.pricing import set_model_price
 from monitoring.trace import build_tree
 
-app = FastAPI(title="AgentScope Lite", version="1.1.0",
+app = FastAPI(title="AgentScope Lite", version="1.2.0",
               description="Lightweight monitoring & evaluation for AI agents.")
 _agents: dict[str, DemoAgent] = {}
 
@@ -130,6 +133,92 @@ def ingest_traces(batch: IngestBatch, authorization: Optional[str] = Header(None
             except IntegrityError:
                 rejected.append(trace.id)
     return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected}
+
+
+# ---------------------------------------------------------------- datasets & experiments
+class DatasetRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    description: Optional[str] = Field(None, max_length=1000)
+    items: list[DatasetItemIn] = Field(..., min_length=1, max_length=MAX_ITEMS)
+
+
+class ExperimentRequest(BaseModel):
+    dataset: str = Field(..., description="dataset name or id")
+    agent: Literal["demo", "baseline"] = "demo"
+    prompt_version: str = "v1"
+    name: Optional[str] = Field(None, max_length=150)
+    judge_criteria: list[str] = []
+
+
+@app.get("/datasets")
+def list_datasets() -> list[dict]:
+    with session_scope() as s:
+        return [{**_row_dict(d), "items": len(d.items)} for d in s.scalars(select(Dataset).order_by(Dataset.id))]
+
+
+@app.post("/datasets", status_code=201)
+def post_dataset(req: DatasetRequest) -> dict:
+    with session_scope() as s:
+        try:
+            ds = create_dataset(s, req.name, req.items, req.description)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        return {**_row_dict(ds), "items": len(ds.items)}
+
+
+@app.get("/datasets/{name_or_id}")
+def get_dataset_items(name_or_id: str) -> dict:
+    with session_scope() as s:
+        try:
+            ds = get_dataset(s, name_or_id)
+        except KeyError:
+            raise HTTPException(404, "dataset not found")
+        return {**_row_dict(ds), "items": [_row_dict(i) for i in ds.items]}
+
+
+@app.post("/experiments", status_code=201)
+def post_experiment(req: ExperimentRequest) -> dict:
+    """Runs synchronously: fine for small datasets, the CLI is better for large ones."""
+    if req.agent == "demo" and req.prompt_version not in ANSWER_PROMPTS:
+        raise HTTPException(422, f"prompt_version must be one of {sorted(ANSWER_PROMPTS)}")
+    target = baseline_target() if req.agent == "baseline" else get_agent(req.prompt_version)
+    judge = get_judge() if req.judge_criteria else None
+    try:
+        exp_id = run_experiment(req.dataset, target, req.name, judge, req.judge_criteria)
+    except KeyError:
+        raise HTTPException(404, "dataset not found")
+    return get_experiment(exp_id)
+
+
+@app.get("/experiments")
+def list_experiments(dataset: Optional[str] = None) -> list[dict]:
+    with session_scope() as s:
+        q = select(Experiment).order_by(Experiment.created_at.desc())
+        if dataset:
+            try:
+                q = q.where(Experiment.dataset_id == get_dataset(s, dataset).id)
+            except KeyError:
+                raise HTTPException(404, "dataset not found")
+        return [_row_dict(e) for e in s.scalars(q)]
+
+
+@app.get("/experiments/compare")
+def compare(baseline: str, candidate: str) -> dict:
+    try:
+        return compare_experiments(baseline, candidate)
+    except KeyError:
+        raise HTTPException(404, "experiment not found")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+
+
+@app.get("/experiments/{experiment_id}")
+def get_experiment(experiment_id: str) -> dict:
+    with session_scope() as s:
+        e = s.get(Experiment, experiment_id)
+        if e is None:
+            raise HTTPException(404, "experiment not found")
+        return {**_row_dict(e), "results": [_row_dict(r) for r in e.results]}
 
 
 @app.get("/pricing")

@@ -87,6 +87,79 @@ class Evaluation(Base):
     execution: Mapped[Execution] = relationship(back_populates="evaluations")
 
 
+class Dataset(Base):
+    """A named, versionless set of test inputs (loaded from JSONL)."""
+
+    __tablename__ = "datasets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    description: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+
+    items: Mapped[list["DatasetItem"]] = relationship(
+        back_populates="dataset", cascade="all, delete-orphan", order_by="DatasetItem.position"
+    )
+
+
+class DatasetItem(Base):
+    __tablename__ = "dataset_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    dataset_id: Mapped[int] = mapped_column(ForeignKey("datasets.id", ondelete="CASCADE"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+    input: Mapped[str] = mapped_column(Text)
+    eval_config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # EvalConfig fields
+    meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    dataset: Mapped[Dataset] = relationship(back_populates="items")
+
+
+class Experiment(Base):
+    """One agent configuration run over a whole dataset."""
+
+    __tablename__ = "experiments"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(150))
+    dataset_id: Mapped[int] = mapped_column(ForeignKey("datasets.id", ondelete="CASCADE"), index=True)
+    agent_name: Mapped[str] = mapped_column(String(100))
+    agent_version: Mapped[Optional[str]] = mapped_column(String(32))
+    prompt_version: Mapped[Optional[str]] = mapped_column(String(32))
+    mode: Mapped[Optional[str]] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16))  # running | completed | failed
+    created_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    summary: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    results: Mapped[list["ExperimentResult"]] = relationship(
+        back_populates="experiment", cascade="all, delete-orphan", order_by="ExperimentResult.position"
+    )
+
+
+class ExperimentResult(Base):
+    """Outcome of one dataset item inside an experiment (links to the full trace)."""
+
+    __tablename__ = "experiment_results"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    experiment_id: Mapped[str] = mapped_column(ForeignKey("experiments.id", ondelete="CASCADE"), index=True)
+    item_id: Mapped[int] = mapped_column(ForeignKey("dataset_items.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(Integer)
+    execution_id: Mapped[Optional[str]] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16))
+    output: Mapped[Optional[str]] = mapped_column(Text)
+    passed: Mapped[bool] = mapped_column(Boolean)
+    score: Mapped[Optional[float]] = mapped_column(Float)  # mean evaluator score, None if nothing ran
+    duration_ms: Mapped[Optional[float]] = mapped_column(Float)
+    estimated_cost: Mapped[Optional[float]] = mapped_column(Float)
+    total_tokens: Mapped[Optional[int]] = mapped_column(Integer)
+    scores: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # evaluator -> {score, passed}
+    skipped: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    experiment: Mapped[Experiment] = relationship(back_populates="results")
+
+
 class ModelPrice(Base):
     """User-maintained price list. Source and date are stored so costs stay auditable."""
 

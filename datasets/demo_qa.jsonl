@@ -1,0 +1,10 @@
+{"input": "What is (12 + 30) * 2?", "eval": {"contains": ["84"]}, "metadata": {"category": "math"}}
+{"input": "Calculate 2 ^ 10 for me", "eval": {"regex": "\\b1024\\b"}, "metadata": {"category": "math"}}
+{"input": "What is 7 * 6 - 2?", "eval": {"contains": ["40"]}, "metadata": {"category": "math"}}
+{"input": "What is 100 / 8?", "eval": {"contains": ["12.5"]}, "metadata": {"category": "math"}}
+{"input": "What is 10 / 0?", "eval": {"keywords": ["zero", "undefined", "divide"], "keyword_threshold": 0.3}, "metadata": {"category": "edge-case"}}
+{"input": "What time is it now?", "eval": {"regex": "\\d{2}:\\d{2}:\\d{2}"}, "metadata": {"category": "tool"}}
+{"input": "What is today's date?", "eval": {"regex": "\\d{4}-\\d{2}-\\d{2}"}, "metadata": {"category": "tool"}}
+{"input": "How many words are in 'monitoring makes agents reliable'?", "eval": {"contains": ["4"]}, "metadata": {"category": "tool"}}
+{"input": "How many words are in 'small datasets catch big regressions early'?", "eval": {"contains": ["6"]}, "metadata": {"category": "tool"}}
+{"input": "Explain what an AI agent is.", "eval": {"keywords": ["agent", "tool", "goal"], "keyword_threshold": 0.5}, "metadata": {"category": "open"}}

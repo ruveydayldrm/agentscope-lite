@@ -12,10 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sqlalchemy import select  # noqa: E402
 
+from agents.baseline import baseline_target  # noqa: E402
 from agents.demo_agent import DemoAgent  # noqa: E402
 from database.connection import PROJECT_ROOT, session_scope  # noqa: E402
-from database.models import ModelPrice  # noqa: E402
+from database.models import Dataset, Experiment, ModelPrice  # noqa: E402
 from evaluation.evaluators import EvalConfig, evaluate_execution, get_judge  # noqa: E402
+from experiments import compare_experiments, load_jsonl_file, run_experiment  # noqa: E402
 from monitoring.pricing import load_pricing_file  # noqa: E402
 from monitoring.tracker import tracker  # noqa: E402
 
@@ -62,7 +64,27 @@ def main() -> None:
     for text in ["Observability turns agent behaviour into measurable signals.",
                  "Deterministic evaluators complement language model judgments."]:
         keyword_extractor(text)
+    run_experiments()
     print("\nDone. Start the dashboard with:  streamlit run app/dashboard.py")
+
+
+def run_experiments() -> None:
+    """Dataset -> three experiments -> item-by-item comparison."""
+    with session_scope() as s:
+        if s.scalar(select(Dataset).where(Dataset.name == "demo_qa")) is None:
+            load_jsonl_file(s, PROJECT_ROOT / "datasets" / "demo_qa.jsonl",
+                            description="Arithmetic, tool use, an edge case and one open question.")
+    print("\n== experiments on dataset 'demo_qa'")
+    ids = {}
+    for label, target in [("baseline", baseline_target()),
+                          ("agent v1", DemoAgent(prompt_version="v1")),
+                          ("agent v2", DemoAgent(prompt_version="v2"))]:
+        ids[label] = run_experiment("demo_qa", target, name=f"demo_qa · {label}")
+        with session_scope() as s:
+            sm = s.get(Experiment, ids[label]).summary
+        print(f"   {label:9} pass rate {sm['pass_rate']:.0%}  errors {sm['errors']}  p50 {sm['p50_latency_ms']:.1f} ms")
+    c = compare_experiments(ids["baseline"], ids["agent v1"])
+    print(f"   baseline -> agent v1: {c['counts']}")
 
 
 if __name__ == "__main__":

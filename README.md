@@ -17,6 +17,7 @@ The monitoring layer is **framework-independent**, with two ways to integrate:
 
 | Area | What it does |
 |---|---|
+| **Datasets & experiments** | Run any agent version over a JSONL dataset, score every item, get a **leaderboard** and an **item-by-item diff** (improved / regressed) between two runs |
 | **Python SDK + HTTP ingestion** | `agentscope-sdk`: sync and async, `@observe` decorator, contextvar propagation, batching, retries, sampling, idempotent ingestion, optional ingest key |
 | **Execution tracking** | ID, agent, **agent version, prompt version**, input/output, start/end, duration, status, model, tokens, estimated cost, error |
 | **Hierarchical traces** | Nested spans (`router → llm → tool → response`), each with its own **input/output**, duration, status, error, tokens and cost |
@@ -138,6 +139,27 @@ report = evaluate_execution(execution_id, EvalConfig(contains=["84"], max_latenc
 report.results   # list[EvalResult]   report.skipped  # {"llm_judge:groundedness": "no live LLM provider ..."}
 ```
 
+### Datasets and experiments
+
+"Is prompt v2 better than v1?" should be answered with numbers, not by trying three questions by hand.
+
+1. **Dataset.** A JSONL file; each line has an `input`, its own evaluation config, and optional metadata. Datasets are immutable once loaded, so experiments on them stay comparable.
+   ```json
+   {"input": "What is (12 + 30) * 2?", "eval": {"contains": ["84"]}, "metadata": {"category": "math"}}
+   ```
+2. **Experiment.** One agent configuration run over every item. Each item is a normal traced execution, so a failing item opens straight into its trace. An item **passes** if the run succeeded and every gating evaluator passed. `relevance` is lexical, so it is recorded but advisory.
+3. **Comparison.** Two experiments on the same dataset are aligned item by item: `improved` (fail → pass), `regressed` (pass → fail), deltas for pass rate, average score, p50/p95 latency, cost and tokens. Cost totals stay `null` if any item is unpriced.
+
+```bash
+python -m experiments load datasets/demo_qa.jsonl
+python -m experiments run --dataset demo_qa --baseline          # rule-based baseline agent
+python -m experiments run --dataset demo_qa --prompt-version v2 # LangGraph agent, prompt v2
+python -m experiments list
+python -m experiments compare <baseline_id> <candidate_id>
+```
+
+The demo compares the LangGraph agent with a rule-based arithmetic baseline (`agents/baseline.py`), and the result is real: 50% → 80% pass rate. The agent improves on 4 tool questions, and it **regresses** on `10 / 0`: the baseline handles division by zero, but the agent's tool raises. In mock mode, prompt v1 and v2 produce the same answers, so their comparison only differs once a live provider is set. Your own agent plugs in through `FunctionTarget(fn, name=..., version=...)`.
+
 ### Cost calculation
 
 `cost = input_tokens × input_price/1M + output_tokens × output_price/1M`, computed for every LLM span and summed per execution. Prices are stored in the `model_prices` table **together with their source URL and date**, and dated model variants are matched by prefix (`gpt-4o-mini-2024-07-18` uses the `gpt-4o-mini` price). Cost is `NULL` (shown as "unavailable") when tokens are unknown or a model has no price. If even one call in an execution is unpriced, the execution total is `NULL`, because a partial sum would understate the real cost.
@@ -161,14 +183,16 @@ Python 3.11 · FastAPI · Streamlit · SQLite + SQLAlchemy 2.0 · Pydantic v2 ·
 ```
 agentscope-lite/
 ├── app/            main.py (FastAPI) · dashboard.py (Streamlit)
-├── agents/         demo_agent.py (LangGraph) · llm.py (providers + mock)
+├── agents/         demo_agent.py (LangGraph) · baseline.py (rule-based) · llm.py (providers + mock)
 ├── monitoring/     tracker.py · trace.py · ingest.py · metrics.py · pricing.py · redaction.py
 ├── evaluation/     evaluators.py
+├── experiments/    datasets.py · runner.py · __main__.py (CLI)
+├── datasets/       demo_qa.jsonl
 ├── database/       models.py · connection.py
 ├── sdk/            agentscope_sdk/ (client · transport · redaction) · pyproject.toml
 ├── config/         pricing.json (example prices with source + date)
 ├── examples/       run_demo.py · sdk_quickstart.py
-├── tests/          47 tests
+├── tests/          60 tests
 ├── Dockerfile · requirements.txt · pytest.ini
 ```
 
@@ -217,6 +241,10 @@ pytest                               # 4. tests
 | POST | `/executions/{id}/evaluate` | `EvalConfig` body (`expected`, `contains`, `regex`, `json_schema`, `max_latency_ms`, `judge_criteria`, …), returns `{results, skipped}` |
 | GET | `/metrics`, `/metrics/agents` | Aggregates overall and per agent |
 | GET / PUT | `/pricing`, `/pricing/{model}` | List prices / set a price (source required) |
+| GET / POST | `/datasets`, `/datasets/{name}` | List / create (`{name, items: [...]}`, 409 if the name exists) / read items |
+| POST | `/experiments` | `{"dataset": "demo_qa", "agent": "demo" \| "baseline", "prompt_version": "v2"}` runs synchronously |
+| GET | `/experiments`, `/experiments/{id}` | List (filter by `dataset`) / per-item results |
+| GET | `/experiments/compare?baseline=&candidate=` | Item-by-item diff and metric deltas |
 
 ## Demo mode: what is real and what is not
 
@@ -253,4 +281,5 @@ With no API key the agent uses `MockLLM`:
 - Redaction is pattern-based and conservative. It does not detect names, addresses or other free-form PII.
 - SDK delivery is at-most-once once retries are exhausted: there is no on-disk buffer, so traces are lost if the server stays down.
 - The ingest key is a single shared secret, not per-user authentication, which is intentionally out of scope.
-- Roadmap: dataset-based experiments comparing versions side by side, a multi-page dashboard, and CI.
+- Experiments run sequentially and synchronously (also via the API), which is fine for hundreds of items. Large datasets would need a worker and concurrency.
+- Roadmap: a multi-page dashboard with filters and latency percentiles over time, CI, and screenshots.
