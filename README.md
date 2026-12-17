@@ -1,6 +1,11 @@
 # ◎ AgentScope Lite
 
+[![CI](https://github.com/ruveydayldrm/agentscope-lite/actions/workflows/ci.yml/badge.svg)](https://github.com/ruveydayldrm/agentscope-lite/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-8B5CF6)
+
 **Lightweight monitoring, tracing and evaluation for AI agents.**
+
+![Experiments: baseline vs agent, item-by-item](docs/screenshots/experiments.png)
 
 AgentScope Lite records every agent execution, including its hierarchical trace, latency, token usage and estimated cost. It stores everything in SQLite, scores outputs with deterministic and LLM-based evaluators, and shows the results in a dark, developer-focused Streamlit dashboard.
 
@@ -24,7 +29,7 @@ The monitoring layer is **framework-independent**, with two ways to integrate:
 | **Redaction** | API keys, bearer tokens, credentials and e-mails are masked, and payloads are size-limited **before** anything is stored |
 | **Evaluation engine** | 10 deterministic evaluators, custom Python evaluators, and an **LLM-as-a-Judge** with 7 criteria and validated structured output |
 | **Auditable pricing** | Model prices live in the DB with their **source and date**. Unknown price means cost "unavailable", never a guess |
-| **Analytics dashboard** | KPIs, execution table, latency, tokens, success/failure, trace waterfall, **span inspector**, evaluation form, comparison by version |
+| **Multi-page dashboard** | **Overview** (KPIs, runs and p50/p90/p95 latency over time, top errors), **Traces** (search and filters, click a row → waterfall, span inspector, evaluation form), **Experiments** (leaderboard and diff), **Agents & models** (leaderboard with eval score, cost by model and agent) |
 | **REST API** | Run the agent, inspect executions, evaluate, read metrics, manage pricing |
 | **Honest demo mode** | Runs without an API key, and never fabricates tokens, costs or judgments |
 
@@ -182,7 +187,8 @@ Python 3.11 · FastAPI · Streamlit · SQLite + SQLAlchemy 2.0 · Pydantic v2 ·
 
 ```
 agentscope-lite/
-├── app/            main.py (FastAPI) · dashboard.py (Streamlit)
+├── app/            main.py (FastAPI) · dashboard.py (Streamlit entry + navigation) · ui.py (theme, helpers)
+│   └── views/      overview.py · traces.py · experiments.py · models.py
 ├── agents/         demo_agent.py (LangGraph) · baseline.py (rule-based) · llm.py (providers + mock)
 ├── monitoring/     tracker.py · trace.py · ingest.py · metrics.py · pricing.py · redaction.py
 ├── evaluation/     evaluators.py
@@ -192,7 +198,9 @@ agentscope-lite/
 ├── sdk/            agentscope_sdk/ (client · transport · redaction) · pyproject.toml
 ├── config/         pricing.json (example prices with source + date)
 ├── examples/       run_demo.py · sdk_quickstart.py
-├── tests/          60 tests
+├── tests/          68 tests (incl. a headless render of every dashboard page)
+├── .github/        CI: tests on 3.11 + 3.12, demo end to end, Docker build + container smoke test
+├── docs/           screenshots/
 ├── Dockerfile · requirements.txt · pytest.ini
 ```
 
@@ -255,11 +263,13 @@ With no API key the agent uses `MockLLM`:
 
 ## Screenshots
 
-> Run the demo, open the dashboard and add your own captures:
->
-> `docs/screenshots/overview.png`: KPIs, latency and success/failure
-> `docs/screenshots/trace.png`: trace waterfall and evaluations
-> `docs/screenshots/agents.png`: agent comparison
+Captured from the real dashboard after `python examples/run_demo.py` (mock mode, so tokens and cost show as not tracked).
+
+| Overview | Traces |
+|---|---|
+| ![Overview](docs/screenshots/overview.png) | ![Traces](docs/screenshots/traces.png) |
+| **Experiments** | **Agents & models** |
+| ![Experiments](docs/screenshots/experiments.png) | ![Agents & models](docs/screenshots/models.png) |
 
 ## Design decisions
 
@@ -282,4 +292,5 @@ With no API key the agent uses `MockLLM`:
 - SDK delivery is at-most-once once retries are exhausted: there is no on-disk buffer, so traces are lost if the server stays down.
 - The ingest key is a single shared secret, not per-user authentication, which is intentionally out of scope.
 - Experiments run sequentially and synchronously (also via the API), which is fine for hundreds of items. Large datasets would need a worker and concurrency.
-- Roadmap: a multi-page dashboard with filters and latency percentiles over time, CI, and screenshots.
+- The dashboard loads executions into pandas on each refresh (cached for 5 s). That is fine for tens of thousands of rows; beyond that, aggregate in SQL and paginate.
+- Possible next steps: an optional OpenTelemetry exporter, embedding-based relevance, and concurrent experiment runs.

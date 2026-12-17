@@ -1,6 +1,6 @@
-﻿fastapi>=0.110
+fastapi>=0.110
 uvicorn[standard]>=0.29
-streamlit>=1.36
+streamlit>=1.50
 plotly>=5.20
 pandas>=2.0
 sqlalchemy>=2.0

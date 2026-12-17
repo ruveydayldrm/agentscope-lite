@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install
+        run: pip install -r requirements.txt
+      - name: Tests (mock mode, no API keys)
+        env:
+          AGENTSCOPE_LLM_PROVIDER: mock
+        run: pytest -q
+      - name: Demo + experiments CLI end to end
+        env:
+          AGENTSCOPE_LLM_PROVIDER: mock
+          AGENTSCOPE_DB_URL: sqlite:///ci-demo.db
+        run: |
+          python examples/run_demo.py
+          python -m experiments list
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t agentscope-lite:ci .
+      - name: Smoke test API in container
+        run: |
+          docker run -d --name as -p 8000:8000 agentscope-lite:ci
+          for i in $(seq 1 30); do curl -fs localhost:8000/health && break; sleep 2; done
+          curl -fs localhost:8000/health
+          curl -fs "localhost:8000/experiments" | head -c 300
+          docker logs as | tail -20
