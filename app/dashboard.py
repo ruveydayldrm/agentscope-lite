@@ -15,7 +15,7 @@ import streamlit as st  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 
 from database.connection import session_scope  # noqa: E402
-from database.models import Evaluation, Execution, Span  # noqa: E402
+from database.models import Evaluation, Execution, ModelPrice, Span  # noqa: E402
 from monitoring.metrics import summarize_rows  # noqa: E402
 from monitoring.trace import build_tree  # noqa: E402
 
@@ -97,11 +97,12 @@ with st.sidebar:
     st.caption("Monitor · Trace · Evaluate")
     st.divider()
     st.markdown("**Run demo agent**")
-    question = st.text_input("Question", placeholder="What is (12 + 30) * 2?", label_visibility="collapsed")
-    if st.button("Run ▶", type="primary", use_container_width=True) and question.strip():
-        from agents.demo_agent import DemoAgent
+    from agents.demo_agent import ANSWER_PROMPTS, DemoAgent
 
-        result = DemoAgent().run(question.strip())
+    question = st.text_input("Question", placeholder="What is (12 + 30) * 2?", label_visibility="collapsed")
+    prompt_version = st.selectbox("Prompt version", sorted(ANSWER_PROMPTS), help="System prompt used for the answer")
+    if st.button("Run ▶", type="primary", use_container_width=True) and question.strip():
+        result = DemoAgent(prompt_version=prompt_version).run(question.strip())
         st.cache_data.clear()
         (st.success if result.status == "success" else st.error)(
             result.answer or result.error or "", icon="✅" if result.status == "success" else "⚠️")
@@ -188,7 +189,8 @@ with tab_overview:
 # ------------------------------------------------------------------ executions & traces
 with tab_runs:
     table = df.sort_values("start_time", ascending=False)[
-        ["start_time", "agent_name", "status", "mode", "duration_ms", "model_name", "input_tokens",
+        ["start_time", "agent_name", "agent_version", "prompt_version", "status", "mode", "duration_ms",
+         "model_name", "input_tokens",
          "output_tokens", "estimated_cost", "user_input", "agent_output", "error", "id"]]
     st.dataframe(table, use_container_width=True, hide_index=True, height=280, column_config={
         "start_time": st.column_config.DatetimeColumn("Started (UTC)", format="MMM DD HH:mm:ss"),
@@ -228,35 +230,67 @@ with tab_runs:
             st.code(row["user_input"], language=None)
             st.markdown('<div class="card-title">Output</div>', unsafe_allow_html=True)
             st.code(row["agent_output"] or row["error"] or "—", language=None)
-            if tree:
-                st.dataframe(pd.DataFrame([{"span": ("· " * d) + sp.name, "kind": sp.kind, "status": sp.status,
-                                            "ms": round(sp.duration_ms or 0, 2), "tokens": sp.input_tokens}
-                                           for d, sp in tree]), hide_index=True, use_container_width=True)
+            if row["agent_version"] or row["prompt_version"]:
+                st.caption(f"agent v{row['agent_version'] or '?'} · prompt {row['prompt_version'] or '?'}")
+
+        if tree:
+            st.markdown('<div class="card-title">Span inspector</div>', unsafe_allow_html=True)
+            span_labels = {sp.id: f"{'· ' * d}{sp.name}  ({sp.kind}, {sp.duration_ms or 0:.2f} ms, {sp.status})"
+                           for d, sp in tree}
+            span_id = st.selectbox("Span", list(span_labels), format_func=span_labels.get,
+                                   label_visibility="collapsed")
+            sp = next(s for _, s in tree if s.id == span_id)
+            i1, i2 = st.columns(2)
+            i1.caption("Input (redacted)")
+            i1.code(sp.input or "—", language=None)
+            i2.caption("Output (redacted)")
+            i2.code(sp.output or "—", language=None)
+            meta = {"model": sp.model_name, "input_tokens": sp.input_tokens, "output_tokens": sp.output_tokens,
+                    "estimated_cost_usd": sp.estimated_cost, "error": sp.error, "attributes": sp.attributes}
+            st.json({k: v for k, v in meta.items() if v not in (None, {}, "")}, expanded=False)
 
         st.markdown('<div class="card-title">Evaluation</div>', unsafe_allow_html=True)
         with st.form(f"eval-{exec_id}"):
-            e1, e2, e3 = st.columns([2, 2, 1])
-            expected = e1.text_input("Expected output (exact match, optional)")
-            keywords = e2.text_input("Keywords (comma separated, optional)")
-            expect_json = e3.checkbox("Expect JSON")
-            if st.form_submit_button("Run deterministic evaluators"):
-                from evaluation.evaluators import evaluate_execution
+            e1, e2, e3 = st.columns(3)
+            expected = e1.text_input("Expected output (exact match)")
+            contains_txt = e2.text_input("Must contain (comma separated)")
+            keywords = e3.text_input("Keyword coverage (comma separated)")
+            f1, f2, f3, f4 = st.columns([2, 1, 1, 1])
+            regex = f1.text_input("Regex")
+            max_latency = f2.number_input("Max latency ms", min_value=0.0, value=0.0, step=50.0)
+            max_cost = f3.number_input("Max cost $", min_value=0.0, value=0.0, step=0.001, format="%.4f")
+            expect_json = f4.checkbox("Expect JSON")
+            from evaluation.evaluators import JUDGE_CRITERIA, EvalConfig, evaluate_execution, get_judge
 
-                evaluate_execution(exec_id, expected or None,
-                                   [k.strip() for k in keywords.split(",") if k.strip()], expect_json)
+            criteria = st.multiselect("🤖 LLM judge criteria (needs a live provider; otherwise reported as skipped)",
+                                      list(JUDGE_CRITERIA))
+            if st.form_submit_button("Run evaluators"):
+                split = lambda s: [x.strip() for x in s.split(",") if x.strip()]  # noqa: E731
+                config = EvalConfig(expected=expected or None, contains=split(contains_txt), keywords=split(keywords),
+                                    regex=regex or None, expect_json=expect_json,
+                                    max_latency_ms=max_latency or None, max_cost_usd=max_cost or None,
+                                    judge_criteria=criteria)
+                report = evaluate_execution(exec_id, config, get_judge() if criteria else None)
+                st.session_state["eval_skipped"] = report.skipped
                 st.rerun()
+        for name, reason in st.session_state.pop("eval_skipped", {}).items():
+            st.info(f"Skipped **{name}**: {reason}", icon="⏭️")
         if evals:
-            st.dataframe(pd.DataFrame([{"evaluator": v.evaluator, "type": "🤖 LLM judge" if v.kind == "llm_judge"
-                                        else "📐 deterministic", "score": round(v.score, 3),
-                                        "passed": "✅" if v.passed else "❌", "details": str(v.details)}
+            st.dataframe(pd.DataFrame([{"evaluator": v.evaluator, "type": "🤖 LLM judge (estimate)"
+                                        if v.kind == "llm_judge" else "📐 deterministic",
+                                        "score": round(v.score, 3), "passed": "✅" if v.passed else "❌",
+                                        "reasoning": v.reasoning or "", "judge": v.judge_model or "",
+                                        "details": str(v.details)}
                                        for v in evals]), hide_index=True, use_container_width=True)
 
 # ------------------------------------------------------------------ agent comparison
 with tab_agents:
     rows = []
-    for name, g in df.groupby("agent_name"):
-        s = summarize_rows(to_rows(g))
-        rows.append({"agent": name, "runs": s.total, "success_rate": s.success_rate,
+    keyed = df.assign(_v=df["agent_version"].fillna("?"), _p=df["prompt_version"].fillna("-"))
+    for (name, ver, prm), g in keyed.groupby(["agent_name", "_v", "_p"]):
+        s = summarize_rows(to_rows(g.drop(columns=["_v", "_p"])))
+        label = name if ver == "?" else f"{name} v{ver}" + ("" if prm == "-" else f" · {prm}")
+        rows.append({"agent": label, "runs": s.total, "success_rate": s.success_rate,
                      "avg_latency_ms": s.avg_latency_ms, "p95_latency_ms": s.p95_latency_ms,
                      "tokens": s.input_tokens + s.output_tokens, "cost_usd": s.total_cost})
     comp = pd.DataFrame(rows)
@@ -276,3 +310,15 @@ with tab_agents:
         "p95_latency_ms": st.column_config.NumberColumn("p95 ms", format="%.1f"),
         "cost_usd": st.column_config.NumberColumn("Cost", format="$%.6f"),
     })
+
+    with st.expander("Model pricing (used for cost estimates)"):
+        with session_scope() as s:
+            prices = [{"model": p.model, "input $/1M": p.input_per_million, "output $/1M": p.output_per_million,
+                       "as of": p.price_as_of, "source": p.source, "updated (UTC)": p.updated_at}
+                      for p in s.scalars(select(ModelPrice).order_by(ModelPrice.model))]
+        if prices:
+            st.dataframe(pd.DataFrame(prices), hide_index=True, use_container_width=True)
+        else:
+            st.caption("No prices stored, so costs show as unavailable.")
+        st.caption("Manage with `python -m monitoring.pricing load config/pricing.json` or `PUT /pricing/{model}`. "
+                   "Verify prices against the source: they change.")

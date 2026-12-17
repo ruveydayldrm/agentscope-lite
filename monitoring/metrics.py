@@ -1,8 +1,6 @@
-"""Cost calculation and aggregate metrics computed from persisted executions."""
+"""Aggregate metrics computed from persisted executions (pricing lives in pricing.py)."""
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import asdict, dataclass
 from typing import Optional
 
@@ -10,32 +8,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from database.models import Execution
-
-# USD per 1M tokens (input, output). Prices change: verify against your provider
-# and override with register_model_price() or AGENTSCOPE_PRICING='{"model": [in, out]}'.
-PRICING_PER_MILLION: dict[str, tuple[float, float]] = {
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4o": (2.50, 10.00),
-}
-if os.getenv("AGENTSCOPE_PRICING"):
-    PRICING_PER_MILLION.update({k: tuple(v) for k, v in json.loads(os.environ["AGENTSCOPE_PRICING"]).items()})
-
-
-def register_model_price(model: str, input_per_million: float, output_per_million: float) -> None:
-    PRICING_PER_MILLION[model] = (input_per_million, output_per_million)
-
-
-def calculate_cost(model: Optional[str], input_tokens: Optional[int], output_tokens: Optional[int]) -> Optional[float]:
-    """Return USD cost, or None when tokens or the model price are unknown (never guessed)."""
-    if not model or input_tokens is None or output_tokens is None:
-        return None
-    price = PRICING_PER_MILLION.get(model)
-    if price is None:  # allow dated variants, e.g. "gpt-4o-mini-2024-07-18"
-        prefixes = [m for m in PRICING_PER_MILLION if model.startswith(m)]
-        price = PRICING_PER_MILLION[max(prefixes, key=len)] if prefixes else None
-    if price is None:
-        return None
-    return round(input_tokens * price[0] / 1e6 + output_tokens * price[1] / 1e6, 8)
 
 
 @dataclass

@@ -62,7 +62,13 @@ ROUTER_SYSTEM = (
     "calculator(arithmetic expression), clock(no input), word_count(text). "
     'Reply with JSON only: {"tool": "calculator" | "clock" | "word_count" | null, "input": "<string>"}'
 )
-ANSWER_SYSTEM = "You are a concise assistant. If a tool result is given, base the answer on it."
+# Versioned system prompts: every execution records which one produced it.
+ANSWER_PROMPTS = {
+    "v1": "You are a concise assistant. If a tool result is given, base the answer on it.",
+    "v2": ("You are a precise assistant. Answer in one or two sentences. If a tool result is given, "
+           "state the result explicitly and do not add facts that are not in it."),
+}
+AGENT_VERSION = "1.1.0"
 
 
 def heuristic_route(question: str) -> tuple[Optional[str], str]:
@@ -99,9 +105,15 @@ class AgentRunResult:
 class DemoAgent:
     name = "demo-agent"
 
-    def __init__(self, llm: Optional[BaseLLM] = None, tracker: Optional[AgentTracker] = None) -> None:
+    version = AGENT_VERSION
+
+    def __init__(self, llm: Optional[BaseLLM] = None, tracker: Optional[AgentTracker] = None,
+                 prompt_version: str = "v1") -> None:
+        if prompt_version not in ANSWER_PROMPTS:
+            raise ValueError(f"unknown prompt_version '{prompt_version}', choose from {sorted(ANSWER_PROMPTS)}")
         self.llm = llm or get_llm()
         self.tracker = tracker or default_tracker
+        self.prompt_version = prompt_version
         self.graph = self._build_graph()
 
     @property
@@ -123,20 +135,21 @@ class DemoAgent:
     # -- nodes: the ExecutionContext travels via LangGraph's config, keeping nodes thread-safe
     def _route(self, state: AgentState, config: RunnableConfig) -> AgentState:
         ctx: ExecutionContext = config["configurable"]["ctx"]
-        with ctx.span("route", kind="router") as span:
+        with ctx.span("route", kind="router", input=state["question"]) as span:
             if self.llm.is_mock:
                 tool, tool_input = heuristic_route(state["question"])
                 span.attributes["strategy"] = "heuristic"
             else:
                 tool, tool_input = self._llm_route(ctx, state["question"])
                 span.attributes["strategy"] = "llm"
-            span.attributes["tool"] = tool
+            span.set_output({"tool": tool, "tool_input": tool_input})
         return {"tool": tool, "tool_input": tool_input}
 
     def _llm_route(self, ctx: ExecutionContext, question: str) -> tuple[Optional[str], str]:
-        with ctx.span("llm_call", kind="llm", purpose="routing"):
+        with ctx.span("llm_call", kind="llm", input=question, purpose="routing") as span:
             resp = self.llm.complete(question, system=ROUTER_SYSTEM)
             ctx.record_usage(resp.model, resp.input_tokens, resp.output_tokens)
+            span.set_output(resp.text)
         try:
             data = json.loads(re.search(r"\{.*\}", resp.text, re.S).group(0))  # type: ignore[union-attr]
             tool = data.get("tool")
@@ -149,7 +162,7 @@ class DemoAgent:
         name = state["tool"]
         with ctx.span(f"tool:{name}", kind="tool", input=state.get("tool_input", "")) as span:
             result = TOOLS[name](state.get("tool_input", ""))  # type: ignore[index]
-            span.attributes["output"] = result
+            span.set_output(result)
         return {"tool_result": result}
 
     def _respond(self, state: AgentState, config: RunnableConfig) -> AgentState:
@@ -157,16 +170,21 @@ class DemoAgent:
         prompt = f"Question: {state['question']}\n"
         if state.get("tool_result") is not None:
             prompt += f"Tool result ({state['tool']}): {state['tool_result']}\n"
-        with ctx.span("final_response", kind="response"):
-            with ctx.span("llm_call", kind="llm", purpose="answer"):
-                resp = self.llm.complete(prompt + "Answer:", system=ANSWER_SYSTEM)
+        prompt += "Answer:"
+        with ctx.span("final_response", kind="response", input=prompt) as response_span:
+            with ctx.span("llm_call", kind="llm", input=prompt, purpose="answer",
+                          system_prompt=self.prompt_version) as llm_span:
+                resp = self.llm.complete(prompt, system=ANSWER_PROMPTS[self.prompt_version])
                 ctx.record_usage(resp.model, resp.input_tokens, resp.output_tokens)
+                llm_span.set_output(resp.text)
+            response_span.set_output(resp.text)
         return {"answer": resp.text}
 
     def run(self, question: str) -> AgentRunResult:
         ctx: Optional[ExecutionContext] = None
         try:
-            with self.tracker.execution(self.name, question, mode=self.mode) as ctx:
+            with self.tracker.execution(self.name, question, mode=self.mode, agent_version=self.version,
+                                        prompt_version=self.prompt_version) as ctx:
                 final = self.graph.invoke({"question": question}, config={"configurable": {"ctx": ctx}})
                 ctx.set_output(final["answer"])
         except Exception:

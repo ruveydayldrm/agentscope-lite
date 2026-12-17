@@ -1,0 +1,17 @@
+{
+  "_comment": "Example price list in USD per 1M tokens. Prices change: verify against the source before relying on costs, and update 'as_of'. Add your own models (e.g. the Claude model you use) the same way.",
+  "models": {
+    "gpt-4o-mini": {
+      "input": 0.15,
+      "output": 0.60,
+      "source": "https://openai.com/api/pricing",
+      "as_of": "2024-07-18"
+    },
+    "gpt-4o": {
+      "input": 2.50,
+      "output": 10.00,
+      "source": "https://openai.com/api/pricing",
+      "as_of": "2024-10-01"
+    }
+  }
+}

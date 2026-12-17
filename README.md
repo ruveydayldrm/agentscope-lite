@@ -14,12 +14,14 @@ The monitoring layer is **framework-independent**: you can instrument a LangGrap
 
 | Area | What it does |
 |---|---|
-| **Execution tracking** | ID, agent, input/output, start/end, duration, status, model, input/output tokens, estimated cost, error |
-| **Hierarchical traces** | Nested spans (`router → llm → tool → response`), each with its own duration, status, error and usage |
-| **Evaluation engine** | Exact match, keyword match, response length, JSON validity, lexical relevance, plus an optional **LLM-as-a-Judge** |
-| **Analytics dashboard** | KPIs, execution table, latency chart, token chart, success/failure donut, trace waterfall, agent comparison |
-| **REST API** | Run the agent, list and inspect executions, trigger evaluations, read metrics |
-| **Honest demo mode** | Runs without an API key, and never fabricates token or cost numbers |
+| **Execution tracking** | ID, agent, **agent version, prompt version**, input/output, start/end, duration, status, model, tokens, estimated cost, error |
+| **Hierarchical traces** | Nested spans (`router → llm → tool → response`), each with its own **input/output**, duration, status, error, tokens and cost |
+| **Redaction** | API keys, bearer tokens, credentials and e-mails are masked, and payloads are size-limited **before** anything is stored |
+| **Evaluation engine** | 10 deterministic evaluators, custom Python evaluators, and an **LLM-as-a-Judge** with 7 criteria and validated structured output |
+| **Auditable pricing** | Model prices live in the DB with their **source and date**. Unknown price means cost "unavailable", never a guess |
+| **Analytics dashboard** | KPIs, execution table, latency, tokens, success/failure, trace waterfall, **span inspector**, evaluation form, comparison by version |
+| **REST API** | Run the agent, inspect executions, evaluate, read metrics, manage pricing |
+| **Honest demo mode** | Runs without an API key, and never fabricates tokens, costs or judgments |
 
 ## Architecture
 
@@ -55,16 +57,17 @@ flowchart LR
 
 1. `tracker.execution(agent, input)` is a context manager. It creates an `ExecutionContext`, starts a monotonic timer (`time.perf_counter`) and yields to the agent.
 2. Inside, `run.span(name, kind)` opens a nested span. A stack tracks the current parent, so the hierarchy simply follows your `with` blocks. An exception marks the span (and the execution) as `error`, records `Type: message` and is **re-raised**, so monitoring never swallows errors.
-3. `run.record_usage(model, in, out)` adds token counts to the execution *and* to the span currently open, which gives you per-LLM-call usage.
-4. When the block exits, the whole execution and its spans are written to SQLite in **one transaction**. If persistence fails, the error is logged and the agent keeps running, because monitoring must never break the monitored system.
+3. `run.record_usage(model, in, out)` adds token counts to the execution *and* to the span currently open, which gives you per-LLM-call usage. Spans capture their payloads with `input=` and `span.set_output(...)` (dicts and lists are stored as JSON).
+4. When the block exits, the whole execution and its spans are **redacted**, priced and written to SQLite in **one transaction**. If persistence fails, the error is logged and the agent keeps running, because monitoring must never break the monitored system.
 
 ```python
 from monitoring.tracker import tracker
 
-with tracker.execution("my-agent", question) as run:
-    with run.span("llm_call", kind="llm"):
+with tracker.execution("my-agent", question, agent_version="1.2.0", prompt_version="v2") as run:
+    with run.span("llm_call", kind="llm", input=prompt) as span:
         resp = client.messages.create(...)
         run.record_usage(resp.model, resp.usage.input_tokens, resp.usage.output_tokens)
+        span.set_output(resp.content[0].text)
     run.set_output(answer)
 
 @tracker.track("summarizer")          # or decorate any function
@@ -89,17 +92,44 @@ Results are stored in `evaluations` with a `kind` column, so **deterministic sco
 | Evaluator | Kind | Score (0–1) |
 |---|---|---|
 | `exact_match` | 📐 deterministic | 1 if output equals expected (trimmed, case-insensitive by default) |
-| `keyword_match` | 📐 deterministic | share of required keywords found |
-| `response_length` | 📐 deterministic | 1 inside `[min, max]` chars, decays proportionally outside |
+| `contains` | 📐 deterministic | 1 only if **all** required substrings are present |
+| `keyword_match` | 📐 deterministic | keyword coverage: share found, passes at a configurable threshold |
+| `regex_match` | 📐 deterministic | 1 if the pattern matches |
 | `json_validity` | 📐 deterministic | 1 if `json.loads` succeeds |
-| `relevance` | 📐 deterministic | share of the question's content words (stop words removed) that appear in the answer. Transparent, but lexical only |
-| `llm_judge` | 🤖 llm_judge | model rates 1–5, normalized to `(raw-1)/4`, passes at ≥ 4. The raw score, reasoning, judge model and judge tokens are kept in `details` |
+| `json_schema` | 📐 deterministic | 1 if the output validates against a JSON Schema (errors listed) |
+| `response_length` | 📐 deterministic | 1 inside `[min, max]` chars, decays proportionally outside |
+| `relevance` | 📐 deterministic | share of the question's content words that appear in the answer. Transparent, but lexical only |
+| `latency_threshold` / `cost_threshold` | 📐 deterministic | 1 if at or under the limit |
+| custom (`@register_evaluator`) | 📐 deterministic | your own Python function, run on an `EvalInput` |
+| `llm_judge:<criterion>` | 🤖 llm_judge | relevance, correctness, helpfulness, groundedness, instruction following, hallucination risk, tool usage. Rated 1–5, normalized to `(raw-1)/4`, passes at ≥ 4 |
 
-`LLMJudge` **refuses to run on the mock provider**, because a mocked judgment would be fabricated data.
+**LLM judge details.** One call is made per criterion. The reply must validate against a Pydantic schema (`score` an integer 1–5, `reasoning` required); out-of-range scores are rejected, not clamped. Tool results from the trace are passed as context, so *groundedness* and *tool usage* can be judged. Reasoning and the judge model are stored with the score. Judge scores are labelled as **estimates**, not ground truth.
+
+**Skipped, not failed.** When an evaluator has no honest basis for a score, it is reported as *skipped* with a reason. That covers unknown latency or cost, an invalid regex or schema, judge output that fails validation, and no live judge configured. `LLMJudge` **refuses to run on the mock provider**, because a mocked judgment would be fabricated data.
+
+**Custom evaluators** are plain Python functions registered in-process by the developer. Requests can only pick evaluators by *name*; no user-supplied code is ever executed.
+
+```python
+from evaluation.evaluators import EvalConfig, evaluate_execution, get_judge
+
+report = evaluate_execution(execution_id, EvalConfig(contains=["84"], max_latency_ms=500,
+                                                     judge_criteria=["groundedness"]), judge=get_judge())
+report.results   # list[EvalResult]   report.skipped  # {"llm_judge:groundedness": "no live LLM provider ..."}
+```
 
 ### Cost calculation
 
-`cost = input_tokens × input_price/1M + output_tokens × output_price/1M`. Prices are kept in `monitoring/metrics.py` and also match dated model variants by prefix. When the tokens or the model's price are unknown, cost is stored as `NULL`, not guessed. Add a price with `register_model_price("model", in, out)` or with the environment variable `AGENTSCOPE_PRICING='{"model": [in, out]}'`.
+`cost = input_tokens × input_price/1M + output_tokens × output_price/1M`, computed for every LLM span and summed per execution. Prices are stored in the `model_prices` table **together with their source URL and date**, and dated model variants are matched by prefix (`gpt-4o-mini-2024-07-18` uses the `gpt-4o-mini` price). Cost is `NULL` (shown as "unavailable") when tokens are unknown or a model has no price. If even one call in an execution is unpriced, the execution total is `NULL`, because a partial sum would understate the real cost.
+
+```bash
+python -m monitoring.pricing load config/pricing.json     # example prices, verify them first
+python -m monitoring.pricing set my-model 1.0 4.0 --source https://provider.com/pricing --as-of 2026-12-01
+python -m monitoring.pricing list
+```
+
+### Redaction
+
+Before persisting anything, `monitoring/redaction.py` masks Anthropic/OpenAI-style keys, AWS access keys, bearer tokens, `password=` / `api_key:` style credentials and e-mail addresses. It is applied to inputs, outputs, errors and span attributes. Payloads longer than `AGENTSCOPE_MAX_PAYLOAD_CHARS` (default 10 000) are truncated. Add your own patterns with `add_pattern(name, regex)`, or turn redaction off with `AGENTSCOPE_REDACT=0`.
 
 ## Tech stack
 
@@ -111,11 +141,12 @@ Python 3.11 · FastAPI · Streamlit · SQLite + SQLAlchemy 2.0 · Pydantic v2 ·
 agentscope-lite/
 ├── app/            main.py (FastAPI) · dashboard.py (Streamlit)
 ├── agents/         demo_agent.py (LangGraph) · llm.py (providers + mock)
-├── monitoring/     tracker.py · trace.py · metrics.py
+├── monitoring/     tracker.py · trace.py · metrics.py · pricing.py · redaction.py
 ├── evaluation/     evaluators.py
 ├── database/       models.py · connection.py
+├── config/         pricing.json (example prices with source + date)
 ├── examples/       run_demo.py
-├── tests/          23 tests
+├── tests/          36 tests
 ├── Dockerfile · requirements.txt · pytest.ini
 ```
 
@@ -156,11 +187,12 @@ pytest                               # 4. tests
 | Method | Endpoint | Description |
 |---|---|---|
 | GET | `/health` | Provider and mode |
-| POST | `/agent/run` | `{"question": "..."}` runs the traced demo agent |
+| POST | `/agent/run` | `{"question": "...", "prompt_version": "v1"}` runs the traced demo agent |
 | GET | `/executions` | Recent executions (`limit`, `agent_name`) |
-| GET | `/executions/{id}` | Execution with its span tree and evaluations |
-| POST | `/executions/{id}/evaluate` | `{"expected", "keywords", "expect_json"}` |
+| GET | `/executions/{id}` | Execution with its span tree (inputs/outputs) and evaluations |
+| POST | `/executions/{id}/evaluate` | `EvalConfig` body (`expected`, `contains`, `regex`, `json_schema`, `max_latency_ms`, `judge_criteria`, …), returns `{results, skipped}` |
 | GET | `/metrics`, `/metrics/agents` | Aggregates overall and per agent |
+| GET / PUT | `/pricing`, `/pricing/{model}` | List prices / set a price (source required) |
 
 ## Demo mode: what is real and what is not
 
@@ -184,12 +216,15 @@ With no API key the agent uses `MockLLM`:
 - **`None` ≠ `0`.** Unknown tokens or cost stay `NULL` all the way to the UI ("not tracked"), so averages and totals are never polluted with fake zeros.
 - **Monotonic timing.** Durations use `perf_counter`; wall-clock UTC timestamps are only used for ordering and display.
 - **Safe tools.** The calculator walks the Python AST with a whitelist of operators instead of calling `eval`.
-- **SQLite + SQLAlchemy.** Setup is zero-ops, and the database can be swapped through `AGENTSCOPE_DB_URL`.
+- **SQLite + SQLAlchemy.** Setup is zero-ops, and the database can be swapped through `AGENTSCOPE_DB_URL`. A small additive migration adds new nullable columns to databases created by older versions; Alembic is the natural next step.
+- **Versions on every execution.** `agent_version` and `prompt_version` are first-class columns, so any change can be compared on real data. This is the foundation for dataset-based experiments.
+- **Redact at the boundary.** Masking happens in the tracker right before persistence, so no code path can store a raw secret by accident.
 
 ## Limitations and future improvements
 
 - Aggregates are computed in Python. That is fine for thousands of rows; for larger volumes, move them to SQL.
 - Spans are persisted only when the execution ends, so long-running executions are not visible live.
 - The relevance score is lexical. Embedding-based similarity would capture semantics.
-- The price table is static and must be kept current by hand.
-- Possible next steps: async support, OpenTelemetry export, dataset-based regression evals, alert thresholds and a streaming trace view.
+- Prices are user-maintained: the source and date are stored, but nothing fetches updates automatically.
+- Redaction is pattern-based and conservative. It does not detect names, addresses or other free-form PII.
+- Roadmap: an installable SDK with HTTP ingestion (batching, retries, async), dataset-based experiments comparing versions side by side, a multi-page dashboard, and CI.

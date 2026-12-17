@@ -44,16 +44,40 @@ def test_agent_failure_is_recorded(agent):
         assert e.status == "error" and tool_span.status == "error"
 
 
+def test_agent_records_versions_and_span_io():
+    result = DemoAgent(llm=MockLLM(), prompt_version="v2").run("What is 3 * 4?")
+    with session_scope() as s:
+        e = s.get(Execution, result.execution_id)
+        assert (e.agent_version, e.prompt_version) == (DemoAgent.version, "v2")
+        tool = next(sp for sp in e.spans if sp.kind == "tool")
+        assert (tool.input, tool.output) == ("3 * 4", "12")
+    with pytest.raises(ValueError):
+        DemoAgent(llm=MockLLM(), prompt_version="v99")
+
+
 def test_api_flow(monkeypatch, agent):
     from app import main
 
-    monkeypatch.setattr(main, "_agent", agent)
+    monkeypatch.setattr(main, "_agents", {"v1": agent})
     client = TestClient(main.app)
     run = client.post("/agent/run", json={"question": "What is 6 * 7?"}).json()
     assert run["status"] == "success"
     detail = client.get(f"/executions/{run['execution_id']}").json()
-    assert detail["spans"][0]["name"] == "route"
-    evals = client.post(f"/executions/{run['execution_id']}/evaluate", json={"keywords": ["42"]}).json()
-    assert any(e["evaluator"] == "keyword_match" and e["passed"] for e in evals)
+    assert detail["spans"][0]["name"] == "route" and detail["agent_version"] == DemoAgent.version
+    report = client.post(f"/executions/{run['execution_id']}/evaluate",
+                         json={"contains": ["42"], "judge_criteria": ["relevance"]}).json()
+    assert any(e["evaluator"] == "contains" and e["passed"] for e in report["results"])
+    assert "llm_judge:relevance" in report["skipped"]  # no live provider -> skipped, not faked
     assert client.get("/metrics").json()["total"] == 1
     assert client.get("/executions/nope").status_code == 404
+    assert client.post("/agent/run", json={"question": "x", "prompt_version": "v99"}).status_code == 422
+
+
+def test_pricing_api():
+    from app import main
+
+    client = TestClient(main.app)
+    body = {"input_per_million": 1, "output_per_million": 2, "source": "https://example.com", "price_as_of": "2026-01"}
+    assert client.put("/pricing/my-model", json=body).status_code == 200
+    assert client.get("/pricing").json()[0]["model"] == "my-model"
+    assert client.put("/pricing/bad", json={**body, "input_per_million": -1}).status_code == 422

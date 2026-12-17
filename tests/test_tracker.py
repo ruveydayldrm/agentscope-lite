@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from database.connection import session_scope
 from database.models import Execution, Span
-from monitoring.metrics import register_model_price
+from monitoring.pricing import set_model_price
 from monitoring.trace import build_tree
 from monitoring.tracker import AgentTracker
 
@@ -67,7 +67,8 @@ def test_nested_spans_hierarchy_and_status():
 
 
 def test_token_recording_and_cost():
-    register_model_price("test-model", 1.0, 2.0)  # $ per 1M tokens
+    with session_scope() as s:
+        set_model_price(s, "test-model", 1.0, 2.0, source="unit-test")  # $ per 1M tokens
     with tracker.execution("agent-a", "x") as run:
         with run.span("llm_1", kind="llm"):
             run.record_usage("test-model", 1000, 500)
@@ -76,7 +77,33 @@ def test_token_recording_and_cost():
     e = _get(run.id)
     assert (e.input_tokens, e.output_tokens) == (3000, 2000)
     assert e.estimated_cost == pytest.approx(3000 * 1e-6 + 2000 * 2e-6)
-    assert {sp.name: sp.input_tokens for sp in e.spans} == {"llm_1": 1000, "llm_2": 2000}
+    spans = {sp.name: sp for sp in e.spans}
+    assert spans["llm_1"].input_tokens == 1000 and spans["llm_2"].input_tokens == 2000
+    assert spans["llm_1"].estimated_cost == pytest.approx(1000 * 1e-6 + 500 * 2e-6)
+
+
+def test_cost_is_none_if_any_model_is_unpriced():
+    with session_scope() as s:
+        set_model_price(s, "priced", 1.0, 1.0, source="unit-test")
+    with tracker.execution("agent-a", "x") as run:
+        run.record_usage("priced", 100, 100)
+        run.record_usage("unpriced-model", 100, 100)
+    e = _get(run.id)
+    assert e.input_tokens == 200 and e.estimated_cost is None  # partial cost would understate the truth
+
+
+def test_versions_and_span_io_are_recorded_and_redacted():
+    with tracker.execution("agent-a", "my key is sk-ant-abcdefghijklmnop", agent_version="2.0.0",
+                           prompt_version="v3") as run:
+        with run.span("tool", kind="tool", input={"query": "mail me at jane@example.com"}) as span:
+            span.set_output("token=supersecretvalue ok")
+        run.set_output("done")
+    e = _get(run.id)
+    assert (e.agent_version, e.prompt_version) == ("2.0.0", "v3")
+    assert "sk-ant" not in e.user_input and "[REDACTED:anthropic_key]" in e.user_input
+    sp = e.spans[0]
+    assert "jane@example.com" not in sp.input and "[REDACTED:email]" in sp.input
+    assert sp.output == "token=[REDACTED:secret] ok"
 
 
 def test_unknown_usage_stays_none():

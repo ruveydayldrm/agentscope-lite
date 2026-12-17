@@ -1,6 +1,7 @@
 """Hierarchical spans. In-memory while the agent runs; persisted by the tracker."""
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from contextlib import contextmanager
@@ -12,6 +13,16 @@ from typing import Any, Iterator, Optional
 def utcnow() -> datetime:
     """Naive UTC timestamp (SQLite has no timezone support)."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def to_text(value: Any) -> Optional[str]:
+    """Serialize span payloads: strings as-is, structures as JSON."""
+    if value is None or isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(value)
 
 
 @dataclass
@@ -26,10 +37,18 @@ class SpanRecord:
     duration_ms: Optional[float] = None
     status: str = "running"
     error: Optional[str] = None
+    input: Optional[str] = None
+    output: Optional[str] = None
     model_name: Optional[str] = None
     input_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
     _t0: float = field(default_factory=time.perf_counter, repr=False)
+
+    def set_input(self, value: Any) -> None:
+        self.input = to_text(value)
+
+    def set_output(self, value: Any) -> None:
+        self.output = to_text(value)
 
     def finish(self, status: str = "success", error: Optional[str] = None) -> None:
         # perf_counter is monotonic -> accurate durations even if the wall clock changes.
@@ -56,12 +75,13 @@ class Trace:
         return self._stack[-1] if self._stack else None
 
     @contextmanager
-    def span(self, name: str, kind: str = "custom", **attributes: Any) -> Iterator[SpanRecord]:
+    def span(self, name: str, kind: str = "custom", input: Any = None, **attributes: Any) -> Iterator[SpanRecord]:
         record = SpanRecord(
             name=name,
             kind=kind,
             parent_id=self.current.id if self.current else None,
             attributes=dict(attributes),
+            input=to_text(input),
         )
         self.spans.append(record)
         self._stack.append(record)
