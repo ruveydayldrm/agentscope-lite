@@ -4,7 +4,10 @@
 
 AgentScope Lite records every agent execution, including its hierarchical trace, latency, token usage and estimated cost. It stores everything in SQLite, scores outputs with deterministic and LLM-based evaluators, and shows the results in a dark, developer-focused Streamlit dashboard.
 
-The monitoring layer is **framework-independent**: you can instrument a LangGraph graph, a raw SDK call or a plain Python function. The included example agent is built with LangGraph.
+The monitoring layer is **framework-independent**, with two ways to integrate:
+
+- **Embedded:** import `monitoring.tracker` and write directly to the database (used by the LangGraph demo agent).
+- **Remote:** `pip install ./sdk` and send traces over HTTP from any project, with batching, retries, sampling and client-side redaction.
 
 > Built as a compact portfolio project. The aim is real functionality and readable code, not enterprise scale.
 
@@ -14,6 +17,7 @@ The monitoring layer is **framework-independent**: you can instrument a LangGrap
 
 | Area | What it does |
 |---|---|
+| **Python SDK + HTTP ingestion** | `agentscope-sdk`: sync and async, `@observe` decorator, contextvar propagation, batching, retries, sampling, idempotent ingestion, optional ingest key |
 | **Execution tracking** | ID, agent, **agent version, prompt version**, input/output, start/end, duration, status, model, tokens, estimated cost, error |
 | **Hierarchical traces** | Nested spans (`router → llm → tool → response`), each with its own **input/output**, duration, status, error, tokens and cost |
 | **Redaction** | API keys, bearer tokens, credentials and e-mails are masked, and payloads are size-limited **before** anything is stored |
@@ -27,30 +31,29 @@ The monitoring layer is **framework-independent**: you can instrument a LangGrap
 
 ```mermaid
 flowchart LR
-    subgraph Agents
+    subgraph InProcess["Embedded (same process)"]
         A1[LangGraph demo agent]
-        A2["Any Python function<br/>@tracker.track"]
+        A2["Any function<br/>@tracker.track"]
+        T[monitoring/tracker.py]
     end
-    subgraph Monitoring["monitoring/ (framework-independent)"]
-        T[tracker.py<br/>ExecutionContext]
-        S[trace.py<br/>nested spans]
-        M[metrics.py<br/>cost & aggregates]
+    subgraph Remote["Remote (any project)"]
+        A3[Custom agent]
+        SDK["agentscope-sdk<br/>batch · retry · redact"]
     end
+    ING["monitoring/ingest.py<br/>validate · redact · price<br/>(single persistence path)"]
     E[evaluation/evaluators.py<br/>deterministic + LLM judge]
-    DB[(SQLite<br/>executions · spans · evaluations)]
+    DB[(SQLite<br/>executions · spans ·<br/>evaluations · model_prices)]
     API[FastAPI<br/>app/main.py]
     UI[Streamlit<br/>app/dashboard.py]
     LLM{{LLM provider<br/>Anthropic · OpenAI · Mock}}
 
-    A1 -->|spans + usage| T
-    A2 --> T
+    A1 & A2 --> T --> ING
     A1 --> LLM
-    T --> S
-    T -->|persist on exit| DB
+    A3 --> SDK -->|POST /ingest/traces| API --> ING
+    ING --> DB
     E --> DB
-    M --> DB
-    API --> A1 & M & E
-    UI --> M & DB
+    API --> E
+    UI --> DB
 ```
 
 ### How monitoring works
@@ -59,6 +62,24 @@ flowchart LR
 2. Inside, `run.span(name, kind)` opens a nested span. A stack tracks the current parent, so the hierarchy simply follows your `with` blocks. An exception marks the span (and the execution) as `error`, records `Type: message` and is **re-raised**, so monitoring never swallows errors.
 3. `run.record_usage(model, in, out)` adds token counts to the execution *and* to the span currently open, which gives you per-LLM-call usage. Spans capture their payloads with `input=` and `span.set_output(...)` (dicts and lists are stored as JSON).
 4. When the block exits, the whole execution and its spans are **redacted**, priced and written to SQLite in **one transaction**. If persistence fails, the error is logged and the agent keeps running, because monitoring must never break the monitored system.
+5. Embedded traces and SDK traces both go through `monitoring/ingest.store_trace()`. Validation (unique span ids, no orphan parents, size limits), redaction and pricing are therefore defined exactly once.
+
+### Remote agents (SDK)
+
+```python
+from agentscope_sdk import AgentScope, observe
+
+client = AgentScope(endpoint="http://localhost:8000")
+
+@observe(kind="retrieval")
+def retrieve(q): ...
+
+with client.trace("support-agent", input=question, agent_version="0.2.0") as trace:
+    docs = retrieve(question)
+    trace.set_output(answer)
+```
+
+`examples/sdk_quickstart.py` contains a sync agent and an async agent with concurrent spans. See [sdk/README.md](sdk/README.md) for batching, retries, sampling and failure behaviour.
 
 ```python
 from monitoring.tracker import tracker
@@ -141,12 +162,13 @@ Python 3.11 · FastAPI · Streamlit · SQLite + SQLAlchemy 2.0 · Pydantic v2 ·
 agentscope-lite/
 ├── app/            main.py (FastAPI) · dashboard.py (Streamlit)
 ├── agents/         demo_agent.py (LangGraph) · llm.py (providers + mock)
-├── monitoring/     tracker.py · trace.py · metrics.py · pricing.py · redaction.py
+├── monitoring/     tracker.py · trace.py · ingest.py · metrics.py · pricing.py · redaction.py
 ├── evaluation/     evaluators.py
 ├── database/       models.py · connection.py
+├── sdk/            agentscope_sdk/ (client · transport · redaction) · pyproject.toml
 ├── config/         pricing.json (example prices with source + date)
-├── examples/       run_demo.py
-├── tests/          36 tests
+├── examples/       run_demo.py · sdk_quickstart.py
+├── tests/          47 tests
 ├── Dockerfile · requirements.txt · pytest.ini
 ```
 
@@ -175,6 +197,7 @@ Install the SDK you want with `pip install anthropic` or `pip install openai`.
 
 ```bash
 python examples/run_demo.py          # 1. run the example agent and generate real records
+python examples/sdk_quickstart.py    #    (with the API running) send traces over HTTP via the SDK
 streamlit run app/dashboard.py       # 2. dashboard  -> http://localhost:8501
 uvicorn app.main:app --reload        # 3. REST API   -> http://localhost:8000/docs
 pytest                               # 4. tests
@@ -187,6 +210,7 @@ pytest                               # 4. tests
 | Method | Endpoint | Description |
 |---|---|---|
 | GET | `/health` | Provider and mode |
+| POST | `/ingest/traces` | Batch trace ingestion (SDK or any HTTP client). Idempotent. Bearer key if `AGENTSCOPE_INGEST_KEY` is set |
 | POST | `/agent/run` | `{"question": "...", "prompt_version": "v1"}` runs the traced demo agent |
 | GET | `/executions` | Recent executions (`limit`, `agent_name`) |
 | GET | `/executions/{id}` | Execution with its span tree (inputs/outputs) and evaluations |
@@ -227,4 +251,6 @@ With no API key the agent uses `MockLLM`:
 - The relevance score is lexical. Embedding-based similarity would capture semantics.
 - Prices are user-maintained: the source and date are stored, but nothing fetches updates automatically.
 - Redaction is pattern-based and conservative. It does not detect names, addresses or other free-form PII.
-- Roadmap: an installable SDK with HTTP ingestion (batching, retries, async), dataset-based experiments comparing versions side by side, a multi-page dashboard, and CI.
+- SDK delivery is at-most-once once retries are exhausted: there is no on-disk buffer, so traces are lost if the server stays down.
+- The ingest key is a single shared secret, not per-user authentication, which is intentionally out of scope.
+- Roadmap: dataset-based experiments comparing versions side by side, a multi-page dashboard, and CI.

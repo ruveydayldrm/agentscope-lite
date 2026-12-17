@@ -20,9 +20,7 @@ from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Optional
 
 from database.connection import session_scope
-from database.models import Execution, Span
-from monitoring.pricing import calculate_cost, lookup_price
-from monitoring.redaction import redact, redact_value
+from monitoring.ingest import SpanIn, TraceIn, UsageIn, store_trace
 from monitoring.trace import SpanRecord, Trace, utcnow
 
 logger = logging.getLogger("agentscope")
@@ -110,39 +108,27 @@ class AgentTracker:
     def _persist(self, ctx: ExecutionContext) -> None:
         # Monitoring must never break the monitored agent: log and continue on DB errors.
         try:
+            trace = TraceIn(
+                id=ctx.id, agent_name=ctx.agent_name, input=ctx.user_input, output=ctx.output,
+                start_time=ctx.start_time, end_time=ctx.end_time, duration_ms=ctx.duration_ms,
+                status=ctx.status, error=ctx.error, mode=ctx.mode, agent_version=ctx.agent_version,
+                prompt_version=ctx.prompt_version,
+                usage=[UsageIn(model=m, input_tokens=i, output_tokens=o) for m, i, o in ctx._usage],
+                spans=[_to_span_in(s) for s in ctx.trace.spans],
+            )
             with self._session_factory() as session:
-                ctx.estimated_cost = _execution_cost(session, ctx._usage)
-                execution = Execution(
-                    id=ctx.id, agent_name=ctx.agent_name, user_input=redact(ctx.user_input),
-                    agent_output=redact(ctx.output), start_time=ctx.start_time, end_time=ctx.end_time,
-                    duration_ms=ctx.duration_ms, status=ctx.status, mode=ctx.mode,
-                    agent_version=ctx.agent_version, prompt_version=ctx.prompt_version,
-                    model_name=ctx.model_name, input_tokens=ctx.input_tokens,
-                    output_tokens=ctx.output_tokens, estimated_cost=ctx.estimated_cost, error=redact(ctx.error),
-                )
-                execution.spans = [_to_row(session, s) for s in ctx.trace.spans]
-                session.add(execution)
+                execution = store_trace(session, trace)
+                ctx.estimated_cost = execution.estimated_cost if execution else None
         except Exception:  # pragma: no cover - defensive
             logger.exception("AgentScope: failed to persist execution %s", ctx.id)
 
 
-def _execution_cost(session, usage: list[tuple[Optional[str], Optional[int], Optional[int]]]) -> Optional[float]:
-    """Sum of per-call costs; None if any call is unpriced or has unknown tokens."""
-    if not usage:
-        return None
-    costs = [calculate_cost(i, o, lookup_price(session, m)) for m, i, o in usage]
-    return None if any(c is None for c in costs) else round(sum(costs), 8)  # type: ignore[arg-type]
-
-
-def _to_row(session, s: SpanRecord) -> Span:
-    cost = (calculate_cost(s.input_tokens, s.output_tokens, lookup_price(session, s.model_name))
-            if s.model_name else None)
-    return Span(
+def _to_span_in(s: SpanRecord) -> SpanIn:
+    return SpanIn(
         id=s.id, parent_id=s.parent_id, name=s.name, kind=s.kind, start_time=s.start_time,
-        end_time=s.end_time, duration_ms=s.duration_ms, status=s.status, error=redact(s.error),
-        input=redact(s.input), output=redact(s.output), model_name=s.model_name,
-        input_tokens=s.input_tokens, output_tokens=s.output_tokens, estimated_cost=cost,
-        attributes=redact_value(s.attributes),
+        end_time=s.end_time, duration_ms=s.duration_ms, status=s.status, error=s.error, input=s.input,
+        output=s.output, model_name=s.model_name, input_tokens=s.input_tokens,
+        output_tokens=s.output_tokens, attributes=s.attributes,
     )
 
 

@@ -4,16 +4,20 @@ Run:  uvicorn app.main:app --reload     (docs at http://localhost:8000/docs)
 """
 from __future__ import annotations
 
+import hmac
+import os
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from agents.demo_agent import ANSWER_PROMPTS, DemoAgent
 from database.connection import session_scope
 from database.models import Execution, ModelPrice
 from evaluation.evaluators import EvalConfig, evaluate_execution, get_judge
+from monitoring.ingest import IngestBatch, store_trace
 from monitoring.metrics import agent_comparison, summarize
 from monitoring.pricing import set_model_price
 from monitoring.trace import build_tree
@@ -98,6 +102,34 @@ def metrics(agent_name: Optional[str] = None) -> dict:
 def metrics_by_agent() -> list[dict]:
     with session_scope() as s:
         return agent_comparison(s)
+
+
+def _check_ingest_key(authorization: Optional[str]) -> None:
+    """If AGENTSCOPE_INGEST_KEY is set, require `Authorization: Bearer <key>` (constant-time compare)."""
+    expected = os.getenv("AGENTSCOPE_INGEST_KEY")
+    if not expected:
+        return
+    provided = (authorization or "").removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
+        raise HTTPException(401, "invalid or missing ingest key")
+
+
+@app.post("/ingest/traces")
+def ingest_traces(batch: IngestBatch, authorization: Optional[str] = Header(None)) -> dict:
+    """Receive traces from the SDK (or any HTTP client). Idempotent per trace id."""
+    _check_ingest_key(authorization)
+    accepted, duplicates, rejected = 0, 0, []
+    with session_scope() as s:
+        for trace in batch.traces:
+            try:
+                with s.begin_nested():  # one bad trace must not drop the rest of the batch
+                    if store_trace(s, trace) is None:
+                        duplicates += 1
+                    else:
+                        accepted += 1
+            except IntegrityError:
+                rejected.append(trace.id)
+    return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected}
 
 
 @app.get("/pricing")
